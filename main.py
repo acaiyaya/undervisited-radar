@@ -11,9 +11,12 @@ TARGET = 100_000
 EMPTY = '{"ranked":[]}\n'
 
 # Growth projection, then launch forecast.
-MATURE = (0.55, 0.65, 0.31, 0.025, 0.018, -0.013, 0.62, 0.15, 0.035)
-LAUNCH = (0.74, 4.70, 0.45, 0.65, 0.55, 3.2, 1650.0, 0.9, 0.13, 25.0, 0.2)
-COUNTS = (0.7, 1.0, 0.06, 1.0, 10.0, -0.017, 0.017, 2)
+MATURE = (0.6246525, 0.7057329, 0.3803773, 0.03639037, 0.02287494, -0.009167554,
+          0.62, 0.15, 0.04613815)
+LAUNCH = (0.6620919, 4.719521, 0.4468349, 0.4957605, 0.55, 2.909938, 1788.286,
+          0.7876147, 0.13, 25, 0.2)
+COUNTS = (0.6831866, 0.9893711, 0.07878262, 1, 10, 0.01743492, 2)
+COLD_DRIFT = -0.014
 
 
 def clip(value, low, high):
@@ -97,12 +100,12 @@ def snapshot_features(snapshot):
         favorites = log((share + 0.015) / (base_share + 0.015))
         sessions = log((session + 4) / (base_session + 4))
         rows.append((ident, (age, volume, favorites, sessions, short, long, rough,
-                            sum(n > 0 for n in recent), daily[0], visits)))
+                            sum(n > 0 for n in recent), daily[0])))
     return drift, rows
 
 
 def probability(row, drift, mature, launch):
-    age, volume, favorites, sessions, short, long, rough, observed, first, visits = row
+    age, volume, favorites, sessions, short, long, rough, observed, first = row
     long_weight, gain, saturation, favorite, session, decay, scale, noise, gate = mature
     (level_weight, intercept, width, launch_fav, launch_session, momentum,
      opening, penalty, age_penalty, launch_drift, early_fav) = launch
@@ -117,7 +120,10 @@ def probability(row, drift, mature, launch):
                  + early_fav * favorites * (age <= 3) + launch_drift * min(drift, 0.028)
                  + momentum * upswing - penalty * large_start
                  - age_penalty * age * (age > 1) + 1.3 * cold)
-        return sigmoid(score / width)
+        log_odds = score / width
+        if 2 <= age <= 4 and -0.002 <= drift < 0.014:
+            log_odds -= 0.14
+        return sigmoid(log_odds)
 
     slope = drift + gain * (growth - drift) * observed / (observed + 3)
     if slope > 0:
@@ -131,25 +137,35 @@ def probability(row, drift, mature, launch):
 
 
 def select(drift, rows, mature=MATURE, launch=LAUNCH, counts=COUNTS):
-    offset, weight, floor, power, drift_weight, cold, viral, quiet_limit = counts
-    if drift < cold:
-        # In a declining week, require a well-observed, sustained climb.
-        rows = [(ident, row) for ident, row in rows
-                if row[7] == 7 and min(row[4], row[5]) >= 0.12 and row[6] < 0.12]
-    probabilities = sorted((-probability(row, drift, mature, launch), ident)
-                           for ident, row in rows)
+    offset, weight, floor, power, drift_weight, viral, quiet_limit = counts
+    ranked = [(ident, probability(row, drift, mature, launch), row) for ident, row in rows]
+    ranked.sort(key=lambda pick: (-pick[1], pick[0]))
     if drift > viral:
-        return [ident for _, ident in probabilities[:10]]
-    if not probabilities or -probabilities[0][0] < 0.14:
+        return [ident for ident, _, _ in ranked[:10]]
+    if drift < COLD_DRIFT:
+        # A cold-week pick needs a sustained climb on both timescales.
+        for ident, chance, row in ranked:
+            short, long, rough, observed = row[4:8]
+            required = 0.19 + 2 * max(0, rough - 0.10)
+            if observed == 7 and min(short, long) >= 0.11 and chance >= required:
+                return [ident]
         return []
-    if drift < cold:
-        return [probabilities[0][1]]
+    if not ranked or ranked[0][1] < 0.14:
+        return []
 
-    total = sum((-p) ** power for p, _ in probabilities if -p > floor)
-    count = round(offset + weight * total + drift_weight * drift)
+    total = sum(chance ** power for _, chance, _ in ranked if chance > floor)
+    count = min(10, round(offset + weight * total + drift_weight * drift))
+    lead = ranked[0][1]
     if drift < -0.002:
+        # Keep a third pick when the leading candidates are closely matched.
+        if quiet_limit == 2 and len(ranked) >= 3 and lead < 0.53 and ranked[2][1] > 0.72 * lead:
+            quiet_limit = 3
         count = min(count, quiet_limit)
-    return [ident for p, ident in probabilities[:max(0, min(10, count))] if -p > floor]
+    else:
+        count = min(count, 8)
+    if len(ranked) > 1 and ranked[1][1] < min(0.22, 0.34 * lead):
+        count = min(count, 1)
+    return [ident for ident, chance, _ in ranked[:max(0, count)] if chance > floor]
 
 
 def answer(read):
