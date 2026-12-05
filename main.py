@@ -66,7 +66,8 @@ def snapshot_features(snapshot):
             raise ValueError("invalid engagement")
         eligible.append((ident, visits, age, daily, share, session))
 
-    drift = median(established) if established else 0.0
+    # A few large titles can move independently of the platform.
+    drift = median(established) if len(established) >= 5 else 0.0
     if not eligible:
         return drift, []
     base_share = max(0.03, median(game[4] for game in eligible))
@@ -78,7 +79,7 @@ def snapshot_features(snapshot):
             continue
         peak = max(daily)
         other_days = sorted(daily)[:-1]
-        faded = len(daily) >= 3 and daily[-1] < 0.6 * peak and peak > 3 * median(other_days)
+        faded = len(daily) >= 2 and daily[-1] < 0.6 * peak and peak > 3 * median(other_days)
         jump = max(((n + 1) / (max(daily[i - 3:i]) + 1)
                     for i, n in enumerate(daily) if i >= 3), default=1.0)
         if faded or jump > 3:
@@ -131,12 +132,18 @@ def probability(row, drift, mature, launch):
 
 def select(drift, rows, mature=MATURE, launch=LAUNCH, counts=COUNTS):
     offset, weight, floor, power, drift_weight, cold, viral, quiet_limit = counts
-    if not rows or drift < cold:
-        return []
+    if drift < cold:
+        # In a declining week, require a well-observed, sustained climb.
+        rows = [(ident, row) for ident, row in rows
+                if row[7] == 7 and min(row[4], row[5]) >= 0.12 and row[6] < 0.12]
     probabilities = sorted((-probability(row, drift, mature, launch), ident)
                            for ident, row in rows)
     if drift > viral:
         return [ident for _, ident in probabilities[:10]]
+    if not probabilities or -probabilities[0][0] < 0.14:
+        return []
+    if drift < cold:
+        return [probabilities[0][1]]
 
     total = sum((-p) ** power for p, _ in probabilities if -p > floor)
     count = round(offset + weight * total + drift_weight * drift)
